@@ -7,9 +7,12 @@ function clampBps(frac: number): number {
   return frac < 0 ? 0 : frac > 10000 ? 10000 : Math.round(frac);
 }
 
-function impactScale(amount: bigint, impBps: bigint | null, maxBps = 80): bigint | null {
-  if (impBps === null || impBps <= BigInt(maxBps)) return amount;
-  return (amount * BigInt(maxBps)) / impBps;
+// Scale down amount so impact doesn't exceed maxBps.
+function scaleByImpact(amount: bigint, impBps: bigint | null, maxBps = 80): bigint | null {
+  if (impBps === null) return amount;
+  if (impBps <= BigInt(maxBps)) return amount;
+  const s = (amount * BigInt(maxBps)) / impBps;
+  return s > 0n ? s : null;
 }
 
 // ── EMA ──────────────────────────────────────────────────────────────
@@ -26,6 +29,8 @@ function emaArr(data: number[], period: number): number {
 const closeHistory: Map<string, number[]> = new Map();
 let lastRebalSeq = -999;
 let firstTradableDone = false;
+// Pending target amounts for buys to send on the bar after sells
+let pendingBuys: OrderInput[] = [];
 
 await runBars({
   onBatch(state, batch) {
@@ -37,11 +42,12 @@ await runBars({
 
     // 1. Accumulate close prices every batch
     for (const symDef of hello.symbols) {
-      const cl = state.close(symDef.symbol);
+      const sym = symDef.symbol;
+      const cl = state.close(sym);
       if (cl !== null) {
-        const arr = closeHistory.get(symDef.symbol) ?? [];
+        const arr = closeHistory.get(sym) ?? [];
         arr.push(Number(cl) / 10 ** symDef.price_scale);
-        closeHistory.set(symDef.symbol, arr);
+        closeHistory.set(sym, arr);
       }
     }
 
@@ -62,15 +68,22 @@ await runBars({
         if (spend > wr) spend = wr;
         if (spend < minNotional) continue;
         const imp = state.impactBps(sym, spend);
-        if (imp !== null) {
-          spend = impactScale(spend, imp) ?? spend;
-        }
-        if (spend >= minNotional) {
-          orders.push({ side: 'buy', symbol: sym, notional_quote_units: spend, max_slippage_bps: 600 });
-        }
+        const adjusted = scaleByImpact(spend, imp);
+        if (adjusted === null || adjusted < minNotional) continue;
+        orders.push({ side: 'buy', symbol: sym, notional_quote_units: adjusted, max_slippage_bps: 600 });
       }
       return orders.slice(0, caps.max_orders_per_bar);
     }
+
+    // ── First clear pending buys from a previous sell-batch ──────────
+    // If we had sells last rebalance, send pending buys now (only buys, no new sells)
+    if (pendingBuys.length > 0 && seq >= 10 && (seq - lastRebalSeq) >= 10) {
+      // Only return buys, no sells this bar
+      const buys = pendingBuys.slice(0, caps.max_orders_per_bar);
+      pendingBuys = [];
+      return buys;
+    }
+    pendingBuys = []; // reset if not applicable
 
     // ── Rebalance every 10 bars after seq >= 10 ────────────────────
     const isRebal = seq >= 10 && (seq - lastRebalSeq) >= 10;
@@ -119,6 +132,7 @@ await runBars({
     const exposureBps = clampBps(idxCur > idxEma ? 9000 : 3500);
 
     // ── Target allocation ────────────────────────────────────────────
+    const equity = state.equity;
     if (top3.length === 0) {
       // Sell all positions
       for (const [sym, pos] of state.positions) {
@@ -129,13 +143,12 @@ await runBars({
       return orders.slice(0, caps.max_orders_per_bar);
     }
 
-    const equity = state.equity;
     const targetPerRaw = (equity * BigInt(exposureBps)) / 10000n / BigInt(top3.length);
     const perSymMax = (24n * equity) / 10000n;
     const targetPer = targetPerRaw < perSymMax ? targetPerRaw : perSymMax;
     const noTradeBand = (4n * equity) / 10000n;
 
-    // ── Sells first ──────────────────────────────────────────────────
+    // ── Phase 1: Sells ──────────────────────────────────────────────
     const sells: OrderInput[] = [];
     for (const [sym, pos] of state.positions) {
       if (pos.qty <= 0n) continue;
@@ -153,6 +166,49 @@ await runBars({
       }
     }
 
-    return sells.slice(0, caps.max_orders_per_bar);
+    // If we have sells, store pending buys and return only sells
+    if (sells.length > 0) {
+      // Compute target buys for each top3 symbol
+      const buys: OrderInput[] = [];
+      for (const sym of top3) {
+        const pos = state.positions.get(sym);
+        const curVal = pos ? state.value(sym, pos.qty) : 0n;
+        const need = curVal < targetPer ? targetPer - curVal : 0n;
+        if (need <= 0n) continue;
+        // 98% of cash, weight room guard
+        let spend = (98n * state.cash) / 100n;
+        const wr = state.weightRoom(sym);
+        if (spend > wr) spend = wr;
+        if (spend > need) spend = need;
+        if (spend < minNotional) continue;
+        const imp = state.impactBps(sym, spend);
+        const adjusted = scaleByImpact(spend, imp);
+        if (adjusted === null || adjusted < minNotional) continue;
+        buys.push({ side: 'buy', symbol: sym, notional_quote_units: adjusted, max_slippage_bps: 600 });
+      }
+      // Store buys for next bar, return sells now
+      pendingBuys = buys.slice(0, caps.max_orders_per_bar);
+      return sells.slice(0, caps.max_orders_per_bar);
+    }
+
+    // No sells needed — do buys + adjustments directly
+    for (const sym of top3) {
+      const pos = state.positions.get(sym);
+      const curVal = pos ? state.value(sym, pos.qty) : 0n;
+      const need = curVal < targetPer ? targetPer - curVal : 0n;
+      if (need <= 0n) continue;
+      if (need <= noTradeBand) continue;
+      let spend = (98n * state.cash) / 100n;
+      const wr = state.weightRoom(sym);
+      if (spend > wr) spend = wr;
+      if (spend > need) spend = need;
+      if (spend < minNotional) continue;
+      const imp = state.impactBps(sym, spend);
+      const adjusted = scaleByImpact(spend, imp);
+      if (adjusted === null || adjusted < minNotional) continue;
+      orders.push({ side: 'buy', symbol: sym, notional_quote_units: adjusted, max_slippage_bps: 600 });
+    }
+
+    return orders.slice(0, caps.max_orders_per_bar);
   },
 });
