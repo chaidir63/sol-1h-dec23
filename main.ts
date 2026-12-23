@@ -1,0 +1,158 @@
+/** Cash-Default Top-3 Momentum: 10-bar Rebalance, EMA16 Gate */
+import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
+
+// ── helpers ──────────────────────────────────────────────────────────
+// Clamp a fractional bps value to [0, 10000], returning integer basis points.
+function clampBps(frac: number): number {
+  return frac < 0 ? 0 : frac > 10000 ? 10000 : Math.round(frac);
+}
+
+function impactScale(amount: bigint, impBps: bigint | null, maxBps = 80): bigint | null {
+  if (impBps === null || impBps <= BigInt(maxBps)) return amount;
+  return (amount * BigInt(maxBps)) / impBps;
+}
+
+// ── EMA ──────────────────────────────────────────────────────────────
+function emaArr(data: number[], period: number): number {
+  if (data.length === 0) return 0;
+  if (data.length < period) return data.reduce((s, v) => s + v, 0) / data.length;
+  const k = 2 / (period + 1);
+  let prev = data[0];
+  for (let i = 1; i < data.length; i++) prev = data[i] * k + prev * (1 - k);
+  return prev;
+}
+
+// ── strategy state (module-level closure) ───────────────────────────
+const closeHistory: Map<string, number[]> = new Map();
+let lastRebalSeq = -999;
+let firstTradableDone = false;
+
+await runBars({
+  onBatch(state, batch) {
+    const hello = state.hello;
+    const caps = hello.caps;
+    const fees = hello.fees;
+    const minNotional = BigInt(fees.min_notional_quote_units);
+    const orders: OrderInput[] = [];
+
+    // 1. Accumulate close prices every batch
+    for (const symDef of hello.symbols) {
+      const cl = state.close(symDef.symbol);
+      if (cl !== null) {
+        const arr = closeHistory.get(symDef.symbol) ?? [];
+        arr.push(Number(cl) / 10 ** symDef.price_scale);
+        closeHistory.set(symDef.symbol, arr);
+      }
+    }
+
+    // If warming up, no orders
+    if (state.warmingUp) return orders;
+
+    const seq = state.seq;
+
+    // ── First tradable bar: equal-weight buy 30% across all symbols ─
+    if (!firstTradableDone && seq >= state.warmupBars && seq < 10) {
+      firstTradableDone = true;
+      const allSyms = hello.symbols.map(s => s.symbol);
+      const exposure = (30n * state.equity) / 10000n;
+      const perSym = exposure / BigInt(allSyms.length);
+      for (const sym of allSyms) {
+        let spend = perSym;
+        const wr = state.weightRoom(sym);
+        if (spend > wr) spend = wr;
+        if (spend < minNotional) continue;
+        const imp = state.impactBps(sym, spend);
+        if (imp !== null) {
+          spend = impactScale(spend, imp) ?? spend;
+        }
+        if (spend >= minNotional) {
+          orders.push({ side: 'buy', symbol: sym, notional_quote_units: spend, max_slippage_bps: 600 });
+        }
+      }
+      return orders.slice(0, caps.max_orders_per_bar);
+    }
+
+    // ── Rebalance every 10 bars after seq >= 10 ────────────────────
+    const isRebal = seq >= 10 && (seq - lastRebalSeq) >= 10;
+    if (!isRebal) return orders;
+    lastRebalSeq = seq;
+
+    // ── Scoring ──────────────────────────────────────────────────────
+    interface SC { sym: string; score: number; eligible: boolean }
+    const scored: SC[] = [];
+
+    for (const symDef of hello.symbols) {
+      const sym = symDef.symbol;
+      const closes = closeHistory.get(sym);
+      if (!closes || closes.length < 12) {
+        scored.push({ sym, score: -Infinity, eligible: false });
+        continue;
+      }
+      const n = closes.length;
+      const price = closes[n - 1];
+      const ret5 = n >= 6 ? price / closes[n - 6] - 1 : 0;
+      const ret11 = n >= 12 ? price / closes[n - 12] - 1 : 0;
+
+      // stdev of last 11 log returns
+      const logRets: number[] = [];
+      for (let i = Math.max(0, n - 11); i < n - 1; i++) {
+        logRets.push(Math.log(closes[i + 1] / closes[i]));
+      }
+      const m = logRets.reduce((s, v) => s + v, 0) / (logRets.length || 1);
+      const sv = Math.sqrt(logRets.reduce((s, v) => s + (v - m) ** 2, 0) / (logRets.length || 1));
+      const score = (0.6 * ret5 + 0.4 * ret11) / (sv + 0.002);
+      const eligible = price > emaArr(closes, 16) && score > 0;
+      scored.push({ sym, score, eligible });
+    }
+
+    const eligible = scored.filter(s => s.eligible).sort((a, b) => b.score - a.score);
+    const top3 = eligible.slice(0, 3).map(s => s.sym);
+
+    // ── Index trend ──────────────────────────────────────────────────
+    const idx: number[] = [];
+    for (const sd of hello.symbols) {
+      const c = closeHistory.get(sd.symbol);
+      if (c && c.length > 0) idx.push(c[c.length - 1] / c[0]);
+    }
+    const idxCur = idx.length > 0 ? idx[idx.length - 1] : 1;
+    const idxEma = emaArr(idx.length > 0 ? idx : [1], 16);
+    const exposureBps = clampBps(idxCur > idxEma ? 9000 : 3500);
+
+    // ── Target allocation ────────────────────────────────────────────
+    if (top3.length === 0) {
+      // Sell all positions
+      for (const [sym, pos] of state.positions) {
+        if (pos.qty > 0n) {
+          orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: 600 });
+        }
+      }
+      return orders.slice(0, caps.max_orders_per_bar);
+    }
+
+    const equity = state.equity;
+    const targetPerRaw = (equity * BigInt(exposureBps)) / 10000n / BigInt(top3.length);
+    const perSymMax = (24n * equity) / 10000n;
+    const targetPer = targetPerRaw < perSymMax ? targetPerRaw : perSymMax;
+    const noTradeBand = (4n * equity) / 10000n;
+
+    // ── Sells first ──────────────────────────────────────────────────
+    const sells: OrderInput[] = [];
+    for (const [sym, pos] of state.positions) {
+      if (pos.qty <= 0n) continue;
+      if (!top3.includes(sym)) {
+        // Not in top3: sell entire position
+        sells.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: 600 });
+        continue;
+      }
+      const curVal = state.value(sym, pos.qty);
+      if (curVal > 0n) {
+        const diff = curVal > targetPer ? curVal - targetPer : targetPer - curVal;
+        if (diff > noTradeBand && curVal > targetPer) {
+          sells.push({ side: 'sell', symbol: sym, qty: (pos.qty * diff) / curVal, max_slippage_bps: 600 });
+        }
+      }
+    }
+
+    return sells.slice(0, caps.max_orders_per_bar);
+  },
+});
